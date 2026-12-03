@@ -3,7 +3,7 @@ name: build mihomo-mikrotik + web
 on:
   push:
     branches: [main, master]
-    paths-ignore: ['**.md']
+    paths-ignore: ['**.md', 'mikrotik/**']
   workflow_dispatch:
     inputs:
       naive_version:
