@@ -38,9 +38,13 @@ RUN sed -i '/^import (/a\    "github.com/metacubex/mihomo/log"' \
     sed -i 's@return nil, fmt.Errorf("proxy %d error: %w", idx, err)@name, _ := mapping["name"].(string)\n                log.Warnln("[Provider %s] skip invalid proxy (idx=%d, name=%q): %v", pdName, idx, name, err)\n                continue@g' \
     adapter/provider/provider.go
 
-RUN curl -fsSL https://github.com/MetaCubeX/mihomo/pull/3326.patch | git apply && \
+# REALITY: X25519MLKEM768 key share in ClientHello (Xray-core >= v26.9.8 requires it).
+# Same change as MetaCubeX/mihomo PR #3326, vendored (patch from wiktorbgu/mihomo-mikrotik) instead of
+# downloading the PR at build time: a merged/updated/closed PR must not break or silently change our build.
+COPY patches/mihomo-reality-x25519mlkem768-clienthello.patch /patches/
+RUN git apply /patches/mihomo-reality-x25519mlkem768-clienthello.patch && \
     grep -q 'BuildAddedX25519MLKEM768HandshakeState' component/tls/utls.go || \
-    { echo "patch did not apply: PR #3326" >&2; exit 1; }
+    { echo "patch did not apply: reality X25519MLKEM768 (patches/)" >&2; exit 1; }
 
 RUN sed -i \
     -e 's/hello\.SessionId\[0\] = 1/hello.SessionId[0] = 26/' \

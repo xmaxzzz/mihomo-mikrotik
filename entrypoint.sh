@@ -278,7 +278,7 @@ read_cfg() {
   echo "    allowed-ips: [$allowed_ips_yaml]"
   echo "    udp: true"
   echo "    ip-stack:"
-  echo "      mode: mips"
+  echo "      mode: auto"
   echo "      congestion-controller: bbr3"
   local dns_raw=$(read_cfg "DNS")
   if [ -n "$dns_raw" ] && ! echo "$dns_raw" | grep -q '\$'; then
@@ -727,6 +727,8 @@ if grep -Eq '^[[:space:]]*\$TUN_IN_AUTOCONFIG' "$CONFIG_FILE"; then
     - $TUN_INET6_ADDRESS
     dns-hijack:
     - any:53
+    - tcp://any:53
+    udp-timeout: 300
     disable-icmp-forwarding: $TUN_DISABLE_ICMP_FORWARDING
 EOF
 )
