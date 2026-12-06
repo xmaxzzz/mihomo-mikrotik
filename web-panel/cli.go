@@ -319,6 +319,22 @@ func modeArg(s string) (string, bool) {
 	return "", false
 }
 
+// agoText — «3 мин назад» для отметки времени проверки.
+func agoText(t time.Time) string {
+	if t.IsZero() {
+		return sym("—", "-")
+	}
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return L("только что", "just now")
+	case d < time.Hour:
+		return fmt.Sprintf(L("%d мин назад", "%dm ago"), int(d.Minutes()))
+	default:
+		return fmt.Sprintf(L("%d ч назад", "%dh ago"), int(d.Hours()))
+	}
+}
+
 func delayText(d int) string {
 	switch {
 	case d < 0:
@@ -424,10 +440,13 @@ func (c *cli) printServers(s *cliState) {
 			c.printSubRow(i+1, x)
 			continue
 		}
+		standby := x.Type == "naive" && x.Standby && x.Enabled
 		var mark string
 		switch {
 		case !x.Enabled:
 			mark = c.dim(sym("·", "-"))
+		case standby:
+			mark = c.yellow(sym("○", "o"))
 		case !x.Loaded:
 			mark = c.red(sym("✕", "x"))
 		case x.Delay == 0:
@@ -449,7 +468,13 @@ func (c *cli) printServers(s *cliState) {
 			addr += ":" + x.Port
 		}
 		ping := padL(delayText(x.Delay), 10)
-		if x.Enabled {
+		if standby {
+			if x.Delay > 0 {
+				ping = c.yellow(ping)
+			} else if x.Delay == 0 {
+				ping = c.red(ping)
+			}
+		} else if x.Enabled {
 			switch {
 			case x.Delay == 0:
 				ping = c.red(ping)
@@ -463,8 +488,17 @@ func (c *cli) printServers(s *cliState) {
 		if x.Active {
 			note = c.cyan(" " + sym("←", "<-") + " " + L("сейчас", "active"))
 		}
-		if x.Type == "naive" && x.Naive != nil && x.Naive.State != "running" && x.Enabled {
+		if standby {
+			note += c.yellow(" " + L("резерв", "standby"))
+			if x.Naive != nil && x.Naive.Probe != nil {
+				note += c.dim(" (" + L("проверен ", "probed ") + agoText(x.Naive.Probe.At) + ")")
+			} else {
+				note += c.dim(L(" (ещё не проверен)", " (not probed yet)"))
+			}
+		} else if x.Type == "naive" && x.Naive != nil && x.Naive.State != "running" && x.Enabled {
 			note += c.yellow(" naive: " + x.Naive.State)
+		} else if x.Type == "naive" && x.Naive != nil && x.Naive.Role == "pinned" && x.Enabled {
+			note += c.dim(L(" закреплён", " pinned"))
 		}
 		if x.Enabled && !x.Loaded && s.Mihomo.OK {
 			note += c.red(L(" ссылка не принята", " link rejected by mihomo"))
@@ -649,13 +683,22 @@ func (c *cli) cmdTest(arg string) error {
 		return err
 	}
 	var r struct {
-		Delay int `json:"delay"`
+		Delay   int    `json:"delay"`
+		Standby bool   `json:"standby"`
+		Error   string `json:"error"`
 	}
 	fmt.Printf("%s %s%s\n", L("Проверяю", "Testing"), shown(x.Name), sym("…", "..."))
 	if err := c.call(http.MethodPost, "/api/servers/"+x.ID+"/test", nil, &r); err != nil {
 		return err
 	}
-	fmt.Printf("%s: %s\n", shown(x.Name), c.delayColored(r.Delay))
+	extra := ""
+	if r.Standby {
+		extra = c.dim(L(" (резерв: проверен отдельным процессом naive)", " (standby: probed by a separate naive process)"))
+	}
+	if r.Error != "" {
+		extra += c.dim(" " + r.Error)
+	}
+	fmt.Printf("%s: %s%s\n", shown(x.Name), c.delayColored(r.Delay), extra)
 	return nil
 }
 

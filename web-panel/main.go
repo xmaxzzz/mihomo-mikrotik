@@ -33,22 +33,26 @@ var staticFS embed.FS
 var version = "dev"
 
 type Config struct {
-	WorkDir   string
-	DataDir   string
-	Listen    string
-	User      string
-	Password  string
-	MihomoAPI string
-	Secret    string
-	Provider  string
-	TestURL   string
-	NaiveBin  string
-	NaiveUID  int
-	NaiveBase int
-	NaiveDNS  string
-	GroupSel  string
-	GroupMan  string
-	TimeoutMs int
+	WorkDir          string
+	DataDir          string
+	Listen           string
+	User             string
+	Password         string
+	MihomoAPI        string
+	Secret           string
+	Provider         string
+	TestURL          string
+	NaiveBin         string
+	NaiveUID         int
+	NaiveBase        int
+	NaiveDNS         string
+	NaiveMax         int           // пул naive: сколько процессов держать запущенными (0 = все)
+	NaiveProbeEvery  time.Duration // проверка резервных naive (по одному)
+	NaiveActiveEvery time.Duration // проверка запущенных naive через их порт
+	NaiveProbePort   int           // служебный порт для проверки резерва
+	GroupSel         string
+	GroupMan         string
+	TimeoutMs        int
 
 	Socket      string        // unix-сокет для консоли (без пароля, только root)
 	MonInterval time.Duration // опрос соединений; 0 = монитор выключен
@@ -66,6 +70,21 @@ func env(k, def string) string {
 	return def
 }
 
+// envDur: длительность Go (10m, 90s) или число секунд.
+func envDur(k string, def time.Duration) time.Duration {
+	v := env(k, "")
+	if v == "" {
+		return def
+	}
+	if d, err := time.ParseDuration(v); err == nil && d > 0 {
+		return d
+	}
+	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		return time.Duration(n) * time.Second
+	}
+	return def
+}
+
 func envInt(k string, def int) int {
 	if v, err := strconv.Atoi(env(k, "")); err == nil {
 		return v
@@ -76,22 +95,26 @@ func envInt(k string, def int) int {
 func loadConfig() Config {
 	wd := env("WORKDIR", "/etc/mihomo")
 	return Config{
-		WorkDir:   wd,
-		DataDir:   env("WEB_DATA_DIR", filepath.Join(wd, "web")),
-		Listen:    env("WEB_LISTEN", "0.0.0.0") + ":" + env("WEB_PORT", "8080"),
-		User:      env("WEB_USER", "admin"),
-		Password:  env("WEB_PASSWORD", os.Getenv("UI_SECRET")),
-		MihomoAPI: "http://127.0.0.1:" + env("UI_PORT", "9090"),
-		Secret:    os.Getenv("UI_SECRET"),
-		Provider:  env("WEB_PROVIDER", "WEB"),
-		TestURL:   env("HEALTH_CHECK_URL", "https://www.gstatic.com/generate_204"),
-		NaiveBin:  env("NAIVE_BIN", "/usr/bin/naive"),
-		NaiveUID:  envInt("NAIVE_UID", 2080),
-		NaiveBase: envInt("NAIVE_BASE_PORT", 20800),
-		NaiveDNS:  env("NAIVE_DNS", ""),
-		GroupSel:  env("WEB_GROUP_SELECTOR", "SELECTOR"),
-		GroupMan:  env("WEB_GROUP_MANUAL", "MANUAL"),
-		TimeoutMs: envInt("HEALTH_CHECK_TIMEOUT", 5000),
+		WorkDir:          wd,
+		DataDir:          env("WEB_DATA_DIR", filepath.Join(wd, "web")),
+		Listen:           env("WEB_LISTEN", "0.0.0.0") + ":" + env("WEB_PORT", "8080"),
+		User:             env("WEB_USER", "admin"),
+		Password:         env("WEB_PASSWORD", os.Getenv("UI_SECRET")),
+		MihomoAPI:        "http://127.0.0.1:" + env("UI_PORT", "9090"),
+		Secret:           os.Getenv("UI_SECRET"),
+		Provider:         env("WEB_PROVIDER", "WEB"),
+		TestURL:          env("HEALTH_CHECK_URL", "https://www.gstatic.com/generate_204"),
+		NaiveBin:         env("NAIVE_BIN", "/usr/bin/naive"),
+		NaiveUID:         envInt("NAIVE_UID", 2080),
+		NaiveBase:        envInt("NAIVE_BASE_PORT", 20800),
+		NaiveDNS:         env("NAIVE_DNS", ""),
+		NaiveMax:         envInt("NAIVE_MAX", 2),
+		NaiveProbeEvery:  envDur("NAIVE_PROBE_INTERVAL", 10*time.Minute),
+		NaiveActiveEvery: envDur("NAIVE_ACTIVE_CHECK", time.Minute),
+		NaiveProbePort:   envInt("NAIVE_PROBE_PORT", envInt("NAIVE_BASE_PORT", 20800)-1),
+		GroupSel:         env("WEB_GROUP_SELECTOR", "SELECTOR"),
+		GroupMan:         env("WEB_GROUP_MANUAL", "MANUAL"),
+		TimeoutMs:        envInt("HEALTH_CHECK_TIMEOUT", 5000),
 
 		Socket:      env("WEB_SOCKET", "/run/mihomo-web.sock"),
 		MonInterval: time.Duration(envInt("WEB_MONITOR_INTERVAL", 5)) * time.Second,
@@ -164,9 +187,20 @@ func serve(cfg Config, store *Store, logger *slog.Logger) int {
 		cfg:   cfg,
 		store: store,
 		mh:    NewMihomo(cfg.MihomoAPI, cfg.Secret, cfg.Provider, cfg.TestURL),
-		naive: NewNaiveManager(cfg.NaiveBin, cfg.NaiveUID, cfg.NaiveDNS, logger),
-		log:   logger,
+		naive: NewNaiveManager(cfg.NaiveBin, cfg.NaiveUID, cfg.NaiveDNS, logger, NaivePool{
+			Max: cfg.NaiveMax, ProbeEvery: cfg.NaiveProbeEvery, ActiveEvery: cfg.NaiveActiveEvery,
+			ProbePort: cfg.NaiveProbePort, TestURL: cfg.TestURL, Timeout: time.Duration(cfg.TimeoutMs+3000) * time.Millisecond,
+		}),
+		log: logger,
 	}
+	// сервер поднят пулом naive — mihomo сразу перепроверяет его, чтобы AUTO/FALLBACK увидели живым
+	app.naive.SetOnActive(func(s Server) {
+		for _, pn := range ProxyNames(&s) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.TimeoutMs+3000)*time.Millisecond)
+			_, _ = app.mh.Delay(ctx, pn, cfg.TimeoutMs)
+			cancel()
+		}
+	})
 	// Порт занимаем первым: второй экземпляр (ручной `mihomo-web serve`) должен упасть сразу,
 	// не трогая naive и unix-сокет работающей панели.
 	tcpLn, err := net.Listen("tcp", cfg.Listen)
@@ -182,6 +216,7 @@ func serve(cfg Config, store *Store, logger *slog.Logger) int {
 		logger.Error("render failed", "err", err)
 	}
 	app.naive.Sync(store.Expanded())
+	go app.naive.Run(monCtx)
 	go app.subLoop(monCtx)
 
 	if cfg.Password == "" {
@@ -198,7 +233,7 @@ func serve(cfg Config, store *Store, logger *slog.Logger) int {
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("listening", "addr", cfg.Listen, "version", version, "naive", app.naive.Available())
+		logger.Info("listening", "addr", cfg.Listen, "version", version, "naive", app.naive.Available(), "naive_max", cfg.NaiveMax)
 		errCh <- srv.Serve(tcpLn)
 	}()
 	// консоль: unix-сокет, доступ только у root внутри контейнера — без пароля
@@ -223,6 +258,7 @@ func serve(cfg Config, store *Store, logger *slog.Logger) int {
 					logger.Warn("initial provider reload", "err", err)
 				}
 				cancel()
+				app.restorePin()
 				return
 			}
 			time.Sleep(2 * time.Second)
@@ -333,6 +369,39 @@ func (a *App) apply(ctx context.Context) string {
 	return ""
 }
 
+// restorePin: после перезапуска контейнера mihomo помнит ручной выбор (store-selected).
+// Если в MANUAL выбран naive-сервер, а пул поднял другие — закрепляем выбранный, иначе трафик уйдёт в закрытый порт.
+func (a *App) restorePin() {
+	if !a.naive.Pooled() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sel, err := a.mh.Group(ctx, a.cfg.GroupSel)
+	if err != nil || sel.Now != a.cfg.GroupMan {
+		return
+	}
+	man, err := a.mh.Group(ctx, a.cfg.GroupMan)
+	if err != nil || man.Now == "" {
+		return
+	}
+	for _, s := range a.store.Expanded() {
+		if s.Type != "naive" || !s.Enabled {
+			continue
+		}
+		for _, pn := range ProxyNames(&s) {
+			if pn == man.Now {
+				if err := a.naive.Pin(ctx, s.ID); err != nil {
+					a.log.Warn("naive: не удалось закрепить выбранный вручную сервер", "server", s.Name, "err", err)
+				} else {
+					a.log.Info("naive: выбранный вручную сервер закреплён", "server", s.Name)
+				}
+				return
+			}
+		}
+	}
+}
+
 func hasNaive(l []Server) bool {
 	for _, s := range l {
 		if s.Type == "naive" && s.Enabled {
@@ -352,13 +421,14 @@ type serverView struct {
 	Delay   int          `json:"delay"`
 	Active  bool         `json:"active"`
 	Naive   *NaiveStatus `json:"naive,omitempty"`
-	Count   int          `json:"count,omitempty"` // подписка: сколько серверов
+	Standby bool         `json:"standby,omitempty"` // naive в резерве пула: процесса нет, Delay — из последней проверки
+	Count   int          `json:"count,omitempty"`   // подписка: сколько серверов
 }
 
 func (a *App) hState(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	out := map[string]any{"version": version, "naive_available": a.naive.Available(), "placeholder": EmptyPlaceholder}
+	out := map[string]any{"version": version, "naive_available": a.naive.Available(), "naive_max": a.cfg.NaiveMax, "placeholder": EmptyPlaceholder}
 
 	mver, merr := a.mh.Version(ctx)
 	out["mihomo"] = map[string]any{"ok": merr == nil, "version": mver, "error": errStr(merr)}
@@ -419,6 +489,12 @@ func (a *App) hState(w http.ResponseWriter, r *http.Request) {
 		if s.Type == "naive" {
 			if st, ok := a.naive.Status(s.ID); ok {
 				v.Naive = &st
+				if st.Role == "standby" {
+					v.Standby, v.Delay = true, -1
+					if st.Probe != nil {
+						v.Delay = st.Probe.Delay
+					}
+				}
 			}
 		}
 		views = append(views, v)
@@ -523,6 +599,24 @@ func (a *App) hTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, errText(errNotFound, wantEN(r)))
 		return
 	}
+	if s.Type == "naive" && s.Enabled {
+		if st, ok := a.naive.Status(s.ID); ok && st.Role == "standby" {
+			// в резерве процесса нет — mihomo проверить не может, проверяем сами на служебном порту
+			ctx, cancel := context.WithTimeout(r.Context(), time.Duration(a.cfg.TimeoutMs+20000)*time.Millisecond)
+			defer cancel()
+			pr, err := a.naive.ProbeNow(ctx, s.ID)
+			if err != nil {
+				writeErr(w, http.StatusBadGateway, errText(err, wantEN(r)))
+				return
+			}
+			out := map[string]any{"delay": pr.Delay, "standby": true}
+			if pr.Err != "" {
+				out["error"] = pr.Err
+			}
+			writeJSON(w, http.StatusOK, out)
+			return
+		}
+	}
 	res := map[string]int{}
 	best := 0
 	for _, pn := range a.proxyNamesFor(s) {
@@ -543,6 +637,7 @@ func (a *App) hTest(w http.ResponseWriter, r *http.Request) {
 func (a *App) hTestAll(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
+	a.naive.Kick() // резервные naive проверяются в фоне по одному
 	if err := a.mh.HealthCheckAll(ctx); err != nil {
 		writeErr(w, http.StatusBadGateway, errText(err, wantEN(r)))
 		return
@@ -577,15 +672,30 @@ func (a *App) hUse(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
+	if s.Type == "naive" {
+		// из резерва пула — запустить и закрепить; место отдаётся за счёт худшего активного
+		if err := a.naive.Pin(ctx, s.ID); err != nil {
+			writeErr(w, http.StatusBadGateway, errText(err, wantEN(r)))
+			return
+		}
+		dctx, dcancel := context.WithTimeout(ctx, time.Duration(a.cfg.TimeoutMs+3000)*time.Millisecond)
+		_, _ = a.mh.Delay(dctx, name, a.cfg.TimeoutMs)
+		dcancel()
+	}
 	if err := a.mh.Select(ctx, a.cfg.GroupMan, name); err != nil {
 		writeErr(w, http.StatusBadGateway, errText(err, wantEN(r)))
 		return
 	}
 	if err := a.mh.Select(ctx, a.cfg.GroupSel, a.cfg.GroupMan); err != nil {
-		writeErr(w, http.StatusBadGateway, errText(err, wantEN(r)))
-		return
+		// свой конфиг (env CONFIG) без MANUAL в SELECTOR: пробуем поставить сервер прямо в SELECTOR
+		if err2 := a.mh.Select(ctx, a.cfg.GroupSel, name); err2 != nil {
+			writeErr(w, http.StatusBadGateway, tr(r,
+				"в группе "+a.cfg.GroupSel+" нет "+a.cfg.GroupMan+" и самого сервера — свой конфиг (env CONFIG)? Уберите CONFIG или добавьте "+a.cfg.GroupMan+" в "+a.cfg.GroupSel+": "+err.Error(),
+				"group "+a.cfg.GroupSel+" contains neither "+a.cfg.GroupMan+" nor the server - custom config (env CONFIG)? Remove CONFIG or add "+a.cfg.GroupMan+" to "+a.cfg.GroupSel+": "+err.Error()))
+			return
+		}
 	}
 	_ = a.mh.CloseConnections(ctx)
 	a.mon.Event("info", "выбран вручную: "+name, "selected manually: "+name)
@@ -611,6 +721,9 @@ func (a *App) hMode(w http.ResponseWriter, r *http.Request) {
 	if err := a.mh.Select(ctx, a.cfg.GroupSel, req.Mode); err != nil {
 		writeErr(w, http.StatusBadGateway, errText(err, wantEN(r)))
 		return
+	}
+	if req.Mode != a.cfg.GroupMan {
+		a.naive.Unpin() // ручной выбор снят — место закреплённого naive отдаётся лучшему
 	}
 	_ = a.mh.CloseConnections(ctx)
 	a.mon.Event("info", "режим: "+req.Mode, "mode: "+req.Mode)

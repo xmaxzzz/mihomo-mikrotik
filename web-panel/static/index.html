@@ -271,6 +271,7 @@ function toast(msg, err){
 function warnOf(d){ if (d && d.warning) toast("Сохранено, но mihomo не перечитал список:\n"+d.warning, true); }
 
 function msClass(d){ if (d<0) return "na"; if (d===0) return "bad"; if (d>400) return "warn"; return ""; }
+function agoText(iso){ const t=Date.parse(iso); if(!t) return "—"; const m=Math.floor((Date.now()-t)/60000); if(m<1) return "только что"; if(m<60) return m+" мин назад"; return Math.floor(m/60)+" ч назад"; }
 function msText(d){ if (d<0) return "—"; if (d===0) return "нет связи"; return d+" мс"; }
 
 async function load(){
@@ -317,7 +318,10 @@ function render(){
     if (x.type==="sub") return subRow(x, tops.indexOf(x));
     const child = !!x.parent, parent = child ? s.servers.find(p=>p.id===x.parent) : null;
     let st="dot", stTitle="выключен";
-    if (x.enabled){
+    const standby = x.type==="naive" && x.standby && x.enabled;
+    if (standby){
+      st+=" warn"; stTitle="резерв пула naive: процесс не запущен (лимит NAIVE_MAX), задержка — из последней проверки";
+    } else if (x.enabled){
       if (!x.loaded){ st+=" bad"; stTitle="mihomo не принял ссылку — проверьте её"; }
       else if (x.delay===0){ st+=" bad"; stTitle="нет связи"; }
       else if (x.delay>0){ st+=" ok"; stTitle="работает"; }
@@ -325,7 +329,12 @@ function render(){
     }
     let sub = "";
     if (x.type==="naive" && x.enabled){
-      const n=x.naive; sub = n ? ("naive: "+(n.state==="running"?"запущен":n.state)+(n.restarts?", перезапусков "+n.restarts:"")) : (state.naive_available?"naive: не запущен":"naive отсутствует в образе");
+      const n=x.naive;
+      if (standby){
+        sub = "naive: резерв" + (n && n.probe ? ", проверен "+agoText(n.probe.at)+(n.probe.error?" — "+n.probe.error:"") : ", ещё не проверен");
+      } else {
+        sub = n ? ("naive: "+(n.state==="running"?"запущен":n.state)+(n.role==="pinned"?", закреплён":"")+(n.restarts?", перезапусков "+n.restarts:"")) : (state.naive_available?"naive: не запущен":"naive отсутствует в образе");
+      }
     } else if (x.enabled && !x.loaded && state.mihomo.ok){ sub="ссылка не распознана mihomo"; }
     if (x.active) sub = "используется сейчас" + (sub?"; "+sub:"");
     if (child && !sub) sub = "из подписки «"+(parent?parent.name:"")+"»";
@@ -389,7 +398,7 @@ $("#list").addEventListener("click", e=>{
   const id=b.closest(".row").dataset.id, x=state.servers.find(s=>s.id===id); if(!x) return;
   const act=b.dataset.act;
   if (act==="use") return guard(b, async()=>{ await api("POST","/api/servers/"+id+"/use"); toast("Теперь трафик идёт через «"+x.name+"»"); });
-  if (act==="test") return guard(b, async()=>{ b.textContent="…"; const r=await api("POST","/api/servers/"+id+"/test"); toast(r.delay>0?"«"+x.name+"»: "+r.delay+" мс":"«"+x.name+"»: нет связи", !(r.delay>0)); });
+  if (act==="test") return guard(b, async()=>{ b.textContent="…"; const r=await api("POST","/api/servers/"+id+"/test"); toast((r.delay>0?"«"+x.name+"»: "+r.delay+" мс":"«"+x.name+"»: нет связи"+(r.error?" ("+r.error+")":""))+(r.standby?" — резерв, проверен отдельным процессом":""), !(r.delay>0)); load(); });
   if (act==="toggle") return guard(b, async()=>{ warnOf(await api("PUT","/api/servers/"+id,{enabled:!x.enabled})); });
   if (act==="del"){ if(!confirm("Удалить «"+x.name+"»"+(x.type==="sub"?" вместе с её серверами":"")+"?")) return; return guard(b, async()=>{ warnOf(await api("DELETE","/api/servers/"+id)); toast("Удалено"); }); }
   if (act==="refresh") return guard(b, async()=>{ b.textContent="Обновляю…"; const r=await api("POST","/api/servers/"+id+"/refresh"); toast("«"+x.name+"»: "+r.count+" серв."); warnOf(r); });
